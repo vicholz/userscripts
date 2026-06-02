@@ -1,8 +1,10 @@
 // ==UserScript==
 // @name         TamperTube
-// @namespace    https://github.com/vicholz/userscripts
+// @namespace    https://github.com/yt-dlp/yt-dlp
 // @version      1.0.0
 // @description  Download menu in YouTube header — decodes all streams including cipher-protected 1080p+
+// @author       yt-dlp-web-helper
+// @icon         https://www.google.com/s2/favicons?sz=64&domain=youtube.com
 // @match        https://www.youtube.com/watch*
 // @match        https://youtube.com/watch*
 // @grant        GM_addStyle
@@ -335,13 +337,17 @@
         });
 
         async function decodeUrl(fmt) {
+            // Plain URL with no cipher — return directly without API call
             if (fmt.rawUrl && !fmt.cipherStr) return fmt.rawUrl;
 
-            let itag = null;
-            try {
-                const baseUrl = new URLSearchParams(fmt.cipherStr).get('url');
-                if (baseUrl) itag = new URL(baseUrl).searchParams.get('itag');
-            } catch {}
+            // Get itag: prefer the stored itag, else parse from cipher URL
+            let itag = fmt.itag ? String(fmt.itag) : null;
+            if (!itag && fmt.cipherStr) {
+                try {
+                    const baseUrl = new URLSearchParams(fmt.cipherStr).get('url');
+                    if (baseUrl) itag = new URL(baseUrl).searchParams.get('itag');
+                } catch {}
+            }
 
             const urlMap = await fetchPlainUrls();
             const url = itag ? urlMap.get(String(itag)) : null;
@@ -447,7 +453,10 @@
 
         for (const fmt of allFmts) {
             const hasCipher = !!(fmt.signatureCipher || fmt.cipher);
-            if (!fmt.url && !hasCipher) continue;
+            // Include SABR-only formats (no url, no cipher) — they have an itag
+            // and the InnerTube API will supply a plain URL for them.
+            // Only skip formats with no itag at all (unidentifiable).
+            if (!fmt.itag) continue;
 
             const mime     = fmt.mimeType || '';
             const isVideo  = mime.startsWith('video/');
@@ -457,6 +466,7 @@
             const entry = {
                 rawUrl:        fmt.url || null,
                 cipherStr:     fmt.signatureCipher || fmt.cipher || null,
+                itag:          fmt.itag,
                 mimeType:      mime,
                 qualityLabel:  fmt.qualityLabel  || null,
                 audioQuality:  fmt.audioQuality  || null,
