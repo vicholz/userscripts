@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         TamperTube
-// @namespace    https://github.com/yt-dlp/yt-dlp
+// @namespace    https://github.com/vicholz/userscripts
 // @version      1.0.0
 // @description  Download menu in YouTube header — decodes all streams including cipher-protected 1080p+
 // @author       yt-dlp-web-helper
