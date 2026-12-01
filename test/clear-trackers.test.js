@@ -24,7 +24,7 @@ describe('userscript metadata', function () {
         assert.match(source, /@name\s+Clear Trackers/);
         assert.match(source, /@namespace\s+https:\/\/github\.com\/vicholz\/userscripts/);
         assert.match(source, /@author\s+Victor Holz/);
-        assert.match(source, /@version\s+1\.0\.0/);
+        assert.match(source, /@version\s+1\.1\.0/);
         assert.match(source, /@match\s+\*:\/\/\*\/\*/);
         assert.match(source, /@grant\s+none/);
         assert.match(source, /@run-at\s+document-start/);
@@ -353,11 +353,151 @@ describe('safety exceptions', function () {
         assert.equal(result.href, oauth);
     });
 
-    it('does not turn a Bing click wrapper with a non-URL token into a navigation', function () {
+    it('unwraps a Bing click wrapper whose u parameter is an a1-prefixed base64 URL', function () {
         const input = 'https://www.bing.com/ck/a?u=a1aHR0cHM6Ly9leGFtcGxlLmNvbS8&ntb=1';
         const result = clean(input);
+        assert.equal(result.unwrapped, true);
+        assert.equal(result.href, 'https://example.com/');
+    });
+});
+
+describe('base64 and compressed redirects', function () {
+    const zlib = require('zlib');
+    const tracked = 'https://example.com/land?utm_source=z&id=3';
+    const cleaned = 'https://example.com/land?id=3';
+    const plusTracked = 'https://ex.am/a?utm_source=z&id=~a';
+    const plusCleaned = 'https://ex.am/a?id=~a';
+
+    function standard(value) {
+        return Buffer.from(value).toString('base64');
+    }
+
+    function urlSafe(value, pad) {
+        const text = Buffer.isBuffer(value) ? value.toString('base64') : standard(value);
+        const safe = text.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+        if (!pad) return safe;
+        return safe + '='.repeat((4 - (safe.length % 4)) % 4);
+    }
+
+    function wrapped(param, encoded) {
+        return 'https://bounce.example/r?' + param + '=' + encoded;
+    }
+
+    it('unwraps standard base64 redirect URLs and strips trackers from the destination', function () {
+        const encoded = standard(tracked);
+        const result = clean(wrapped('redirect', encodeURIComponent(encoded)));
+        assert.equal(result.unwrapped, true);
+        assert.equal(result.href, cleaned);
+
+        const withPlus = standard(plusTracked);
+        assert.match(withPlus, /\+/);
+        assert.match(withPlus, /=/);
+        assert.equal(hrefOf(wrapped('url', encodeURIComponent(withPlus))), plusCleaned);
+
+        const withSlash = standard('https://example.com/xx1?utm_source=z&id=1');
+        assert.match(withSlash, /\//);
+        assert.equal(hrefOf(wrapped('dest', encodeURIComponent(withSlash))), 'https://example.com/xx1?id=1');
+    });
+
+    it('unwraps URL-safe base64 with and without padding', function () {
+        const padded = urlSafe(plusTracked, true);
+        const bare = urlSafe(plusTracked, false);
+        assert.match(padded, /-/);
+        assert.match(padded, /=$/);
+        assert.doesNotMatch(bare, /=/);
+        assert.equal(hrefOf(wrapped('redirect_url', padded)), plusCleaned);
+        assert.equal(hrefOf(wrapped('dest', bare)), plusCleaned);
+        assert.equal(hrefOf(wrapped('target', urlSafe(tracked, false))), cleaned);
+    });
+
+    it('unwraps gzip, zlib, and raw-deflate payloads and strips destination trackers', function () {
+        const cases = [
+            ['gzip', zlib.gzipSync(tracked)],
+            ['zlib-78-01', zlib.deflateSync(tracked, { level: 0 })],
+            ['zlib-78-5e', zlib.deflateSync(tracked, { level: 2 })],
+            ['zlib-78-9c', zlib.deflateSync(tracked, { level: 6 })],
+            ['zlib-78-da', zlib.deflateSync(tracked, { level: 9 })],
+            ['raw', zlib.deflateRawSync(tracked)]
+        ];
+        const magic = {
+            gzip: [0x1f, 0x8b],
+            'zlib-78-01': [0x78, 0x01],
+            'zlib-78-5e': [0x78, 0x5e],
+            'zlib-78-9c': [0x78, 0x9c],
+            'zlib-78-da': [0x78, 0xda]
+        };
+        for (const [label, bytes] of cases) {
+            if (magic[label]) {
+                assert.equal(bytes[0], magic[label][0], label);
+                assert.equal(bytes[1], magic[label][1], label);
+            }
+            const result = clean(wrapped('redirect', encodeURIComponent(bytes.toString('base64'))));
+            assert.equal(result.unwrapped, true, label);
+            assert.equal(result.href, cleaned, label);
+            const safe = clean(wrapped('url', urlSafe(bytes, false)));
+            assert.equal(safe.href, cleaned, label + ' url-safe');
+        }
+    });
+
+    it('reads a simple JSON redirect payload from a known redirect parameter', function () {
+        const payload = JSON.stringify({ url: 'https://example.com/a?utm_source=n&id=2', note: 'go' });
+        const result = clean(wrapped('redirect', urlSafe(payload, false)));
+        assert.equal(result.unwrapped, true);
+        assert.equal(result.href, 'https://example.com/a?id=2');
+    });
+
+    it('can unwrap a non-redirect parameter when the whole value is a base64 http URL', function () {
+        const input = 'https://news.example/story?cmp=' + urlSafe('https://example.com/a?fbclid=1&x=1', false);
+        assert.equal(hrefOf(input), 'https://example.com/a?x=1');
+        const json = urlSafe(JSON.stringify({ url: 'https://example.com/a' }), false);
+        const opaqueJson = clean('https://news.example/story?blob=' + json);
+        assert.equal(opaqueJson.unwrapped, false);
+    });
+
+    it('does not treat JWTs, OAuth state, random base64, or non-http schemes as redirects', function () {
+        const header = Buffer.from('{"alg":"none"}').toString('base64url');
+        const secret = Buffer.from('https://example.com/secret?utm_source=j').toString('base64url');
+        const jwt = header + '.' + secret + '.sig';
+        const jwtUrl = clean('https://example.com/p?url=' + jwt);
+        assert.equal(jwtUrl.unwrapped, false);
+        assert.ok(jwtUrl.href.includes(jwt));
+
+        const state = urlSafe('https://example.com/cb?utm_source=x', false);
+        const stateUrl = 'https://example.com/app?state=' + state + '&id=1';
+        assert.equal(clean(stateUrl).href, stateUrl);
+        assert.equal(clean(stateUrl).unwrapped, false);
+
+        const random = urlSafe('this is not a url at all!!', false);
+        const randomUrl = 'https://example.com/p?blob=' + random + '&id=1';
+        assert.equal(clean(randomUrl).href, randomUrl);
+
+        assert.equal(clean(wrapped('url', urlSafe('javascript:alert(1)', false))).unwrapped, false);
+        assert.equal(clean(wrapped('url', urlSafe('data:text/html,hi', false))).unwrapped, false);
+        assert.equal(clean(wrapped('url', urlSafe('https://user:pass@example.com/secret', false))).unwrapped, false);
+
+        const noise = urlSafe('not-a-url-token-value', false);
+        const bingNoise = clean('https://www.bing.com/ck/a?u=' + noise + '&ntb=1');
+        assert.equal(bingNoise.unwrapped, false);
+    });
+
+    it('rejects oversized, corrupt, and bomb-like compressed values', function () {
+        const huge = 'A'.repeat(9000);
+        const oversized = clean(wrapped('redirect', huge));
+        assert.equal(oversized.unwrapped, false);
+        assert.equal(oversized.href, wrapped('redirect', huge));
+
+        const corrupt = Buffer.from([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert.equal(clean(wrapped('url', corrupt.toString('base64url'))).unwrapped, false);
+
+        const tampered = zlib.gzipSync(Buffer.from(tracked));
+        tampered[tampered.length - 5] ^= 0xff;
+        assert.equal(clean(wrapped('url', tampered.toString('base64url'))).unwrapped, false);
+
+        const bomb = zlib.gzipSync(Buffer.alloc(300000, 0x41));
+        const started = Date.now();
+        const result = clean(wrapped('redirect', bomb.toString('base64url')));
         assert.equal(result.unwrapped, false);
-        assert.equal(result.href, input);
+        assert.ok(Date.now() - started < 2000);
     });
 });
 
