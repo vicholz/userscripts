@@ -1,0 +1,8 @@
+{
+  "name": "userscripts",
+  "private": true,
+  "description": "Tampermonkey/Greasemonkey userscripts",
+  "scripts": {
+    "test": "node --test test/clear-trackers.test.js"
+  }
+}
