@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Clear Trackers
 // @namespace    https://github.com/vicholz/userscripts
-// @version      1.0.0
-// @description  Strip tracking parameters and unwrap URL-encoded http(s) redirects. Inspired by ClearURLs.
+// @version      1.1.0
+// @description  Strip tracking parameters and unwrap encoded http(s) redirects. Inspired by ClearURLs.
 // @author       Victor Holz
 // @homepageURL  https://github.com/vicholz/userscripts
 // @downloadURL  https://github.com/vicholz/userscripts/raw/master/ClearTrackers.user.js
@@ -15,8 +15,10 @@
 
 // Clear Trackers
 //
-// Removes tracking query/hash parameters and follows URL-encoded http(s) redirects
+// Removes tracking query/hash parameters and follows encoded http(s) redirects
 // (Google /url, Facebook l.php, YouTube /redirect, Outlook SafeLinks, and similar).
+// Redirect parameters may be percent-encoded, base64 (standard or URL-safe), or
+// base64 wrapped around gzip, zlib, or raw deflate.
 //
 // The cleaning model follows ClearURLs (https://github.com/ClearURLs/Addon):
 // providers have a host match, parameter rules, optional raw path rules, exceptions,
@@ -110,6 +112,48 @@
         'continue', 'continue_url', 'return_url', 'returnurl',
         'outbound', 'open_url', 'mpre', 'murl'
     ];
+
+    var GENERIC_REDIRECT_SET = Object.create(null);
+    for (var genericIndex = 0; genericIndex < GENERIC_REDIRECT_PARAMS.length; genericIndex++) {
+        GENERIC_REDIRECT_SET[GENERIC_REDIRECT_PARAMS[genericIndex]] = true;
+    }
+
+    // Names that are credentials or auth material, not bounce links. A base64
+    // blob in one of these must not be treated as a redirect, even if the
+    // decoded bytes happen to be a URL. JWTs are also rejected by shape
+    // (three dot-separated segments) before any decode.
+    var ENCODED_REDIRECT_DENY = {
+        state: true,
+        code: true,
+        nonce: true,
+        token: true,
+        jwt: true,
+        assertion: true,
+        access_token: true,
+        refresh_token: true,
+        id_token: true,
+        idtoken: true,
+        auth_token: true,
+        authtoken: true,
+        session: true,
+        sessionid: true,
+        csrf: true,
+        csrf_token: true,
+        sig: true,
+        signature: true,
+        client_secret: true,
+        code_challenge: true,
+        code_verifier: true,
+        samlrequest: true,
+        samlresponse: true,
+        samlart: true,
+        relaystate: true
+    };
+
+    var MAX_BASE64_CHARS = 8192;
+    var MAX_COMPRESSED_BYTES = 65536;
+    var MAX_INFLATE_OUTPUT = 65536;
+    var MAX_INFLATE_SYMBOLS = 200000;
 
     var SENSITIVE_PATH = /(?:^|\/)(?:oauth2?|openid-connect|openid|authorize|signin|sign-in|login|log-in|logout|log-out|sso|saml|auth|wp-login|checkout|checkouts|payment|payments|billing|recaptcha|hcaptcha|captcha|two-factor|2fa|mfa)(?:\.php)?(?:\/|$)/i;
     var PAY_PATH = /(?:^|\/)pay(?:\/|$)/i;
@@ -498,12 +542,484 @@
         return value;
     }
 
+    // --- base64 and deflate -------------------------------------------------
+    // Synchronous and dependency-free so document-start and click handlers can
+    // use it. Inflate output, input, and symbol counts are capped so a hostile
+    // blob cannot expand without bound.
+
+    var B64_INDEX = (function () {
+        var map = new Uint8Array(128);
+        var i;
+        for (i = 0; i < 128; i++) map[i] = 255;
+        var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+        for (i = 0; i < alphabet.length; i++) map[alphabet.charCodeAt(i)] = i;
+        return map;
+    })();
+
+    var LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    var LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    var DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+    var DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+    var CLEN_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    var EMPTY_TREE = [];
+
+    function decodeBase64(input) {
+        if (typeof input !== 'string') return null;
+        var source = input.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+        if (!source || source.length > MAX_BASE64_CHARS) return null;
+        var pad = 0;
+        while (source.length > 0 && source.charAt(source.length - 1) === '=') {
+            pad++;
+            source = source.slice(0, -1);
+        }
+        if (pad > 2) return null;
+        if ((source.length + pad) % 4 === 1) return null;
+        var mod = source.length % 4;
+        if (mod === 1) return null;
+        var out = new Uint8Array(Math.floor((source.length * 3) / 4));
+        var o = 0;
+        var i = 0;
+        while (i + 4 <= source.length) {
+            var c0 = B64_INDEX[source.charCodeAt(i)];
+            var c1 = B64_INDEX[source.charCodeAt(i + 1)];
+            var c2 = B64_INDEX[source.charCodeAt(i + 2)];
+            var c3 = B64_INDEX[source.charCodeAt(i + 3)];
+            if (c0 === 255 || c1 === 255 || c2 === 255 || c3 === 255) return null;
+            out[o++] = (c0 << 2) | (c1 >> 4);
+            out[o++] = ((c1 & 15) << 4) | (c2 >> 2);
+            out[o++] = ((c2 & 3) << 6) | c3;
+            i += 4;
+        }
+        if (i < source.length) {
+            var d0 = B64_INDEX[source.charCodeAt(i)];
+            var d1 = B64_INDEX[source.charCodeAt(i + 1)];
+            if (d0 === 255 || d1 === 255) return null;
+            out[o++] = (d0 << 2) | (d1 >> 4);
+            if (source.length - i === 3) {
+                var d2 = B64_INDEX[source.charCodeAt(i + 2)];
+                if (d2 === 255) return null;
+                out[o++] = ((d1 & 15) << 4) | (d2 >> 2);
+            } else if (source.length - i !== 2) {
+                return null;
+            }
+        }
+        return o === out.length ? out : out.subarray(0, o);
+    }
+
+    function BitReader(bytes) {
+        this.b = bytes;
+        this.p = 0;
+        this.buf = 0;
+        this.n = 0;
+    }
+
+    BitReader.prototype.bits = function (count) {
+        if (count === 0) return 0;
+        var data = this.b;
+        while (this.n < count) {
+            if (this.p >= data.length) return -1;
+            this.buf |= data[this.p++] << this.n;
+            this.n += 8;
+        }
+        var value = this.buf & ((1 << count) - 1);
+        this.buf >>>= count;
+        this.n -= count;
+        return value;
+    };
+
+    BitReader.prototype.align = function () {
+        var drop = this.n & 7;
+        if (drop && this.bits(drop) < 0) return false;
+        return this.n === 0;
+    };
+
+    function buildHuffmanTree(lengths) {
+        var counts = [];
+        var max = 0;
+        var used = 0;
+        var i;
+        for (i = 0; i < lengths.length; i++) {
+            var len = lengths[i] | 0;
+            if (!len) continue;
+            if (len > 15) return null;
+            counts[len] = (counts[len] || 0) + 1;
+            if (len > max) max = len;
+            used++;
+        }
+        if (!used) return EMPTY_TREE;
+        var next = [];
+        var code = 0;
+        for (var bits = 1; bits <= max; bits++) {
+            code = (code + (counts[bits - 1] || 0)) << 1;
+            next[bits] = code;
+        }
+        var root = [null, null];
+        for (i = 0; i < lengths.length; i++) {
+            var length = lengths[i] | 0;
+            if (!length) continue;
+            var assigned = next[length]++;
+            if (assigned >= (1 << length)) return null;
+            var node = root;
+            for (var bit = length - 1; bit >= 0; bit--) {
+                var side = (assigned >>> bit) & 1;
+                if (bit === 0) {
+                    if (node[side] != null) return null;
+                    node[side] = i;
+                } else {
+                    if (node[side] == null) node[side] = [null, null];
+                    else if (typeof node[side] !== 'object') return null;
+                    node = node[side];
+                }
+            }
+        }
+        return root;
+    }
+
+    function decodeSymbol(reader, tree) {
+        if (tree === EMPTY_TREE) return -1;
+        var node = tree;
+        while (node && typeof node === 'object') {
+            var bit = reader.bits(1);
+            if (bit < 0) return -1;
+            node = node[bit];
+        }
+        return typeof node === 'number' ? node : -1;
+    }
+
+    function fixedHuffmanTrees() {
+        var lit = new Array(288);
+        var dist = new Array(32);
+        var i;
+        for (i = 0; i <= 143; i++) lit[i] = 8;
+        for (i = 144; i <= 255; i++) lit[i] = 9;
+        for (i = 256; i <= 279; i++) lit[i] = 7;
+        for (i = 280; i <= 287; i++) lit[i] = 8;
+        for (i = 0; i < 32; i++) dist[i] = 5;
+        var litTree = buildHuffmanTree(lit);
+        var distTree = buildHuffmanTree(dist);
+        if (!litTree || !distTree || litTree === EMPTY_TREE || distTree === EMPTY_TREE) {
+            throw new Error('Clear Trackers: fixed Huffman trees failed to build');
+        }
+        return { lit: litTree, dist: distTree };
+    }
+
+    var FIXED_TREES = fixedHuffmanTrees();
+
+    function readDynamicTrees(reader) {
+        var hlit = reader.bits(5);
+        var hdist = reader.bits(5);
+        var hclen = reader.bits(4);
+        if (hlit < 0 || hdist < 0 || hclen < 0) return null;
+        hlit += 257;
+        hdist += 1;
+        hclen += 4;
+        var clens = new Array(19);
+        var i;
+        for (i = 0; i < 19; i++) clens[i] = 0;
+        for (i = 0; i < hclen; i++) {
+            var clen = reader.bits(3);
+            if (clen < 0) return null;
+            clens[CLEN_ORDER[i]] = clen;
+        }
+        var clTree = buildHuffmanTree(clens);
+        if (!clTree || clTree === EMPTY_TREE) return null;
+        var total = hlit + hdist;
+        var lengths = new Array(total);
+        var n = 0;
+        while (n < total) {
+            var sym = decodeSymbol(reader, clTree);
+            if (sym < 0 || sym > 18) return null;
+            if (sym < 16) {
+                lengths[n++] = sym;
+            } else {
+                var repeat;
+                var value = 0;
+                if (sym === 16) {
+                    if (!n) return null;
+                    repeat = reader.bits(2);
+                    if (repeat < 0) return null;
+                    repeat += 3;
+                    value = lengths[n - 1];
+                } else if (sym === 17) {
+                    repeat = reader.bits(3);
+                    if (repeat < 0) return null;
+                    repeat += 3;
+                } else {
+                    repeat = reader.bits(7);
+                    if (repeat < 0) return null;
+                    repeat += 11;
+                }
+                if (n + repeat > total) return null;
+                while (repeat--) lengths[n++] = value;
+            }
+        }
+        var litTree = buildHuffmanTree(lengths.slice(0, hlit));
+        var distTree = buildHuffmanTree(lengths.slice(hlit));
+        if (!litTree || !distTree) return null;
+        return { lit: litTree, dist: distTree };
+    }
+
+    function inflateStored(reader, out, state) {
+        if (!reader.align()) return false;
+        if (reader.p + 4 > reader.b.length) return false;
+        var len = reader.b[reader.p] | (reader.b[reader.p + 1] << 8);
+        var nlen = reader.b[reader.p + 2] | (reader.b[reader.p + 3] << 8);
+        reader.p += 4;
+        if ((len ^ 0xffff) !== nlen) return false;
+        if (reader.p + len > reader.b.length) return false;
+        if (state.len + len > state.max) return false;
+        out.set(reader.b.subarray(reader.p, reader.p + len), state.len);
+        state.len += len;
+        reader.p += len;
+        return true;
+    }
+
+    function inflateCodes(reader, out, state, litTree, distTree) {
+        while (state.symbols < MAX_INFLATE_SYMBOLS) {
+            state.symbols++;
+            var sym = decodeSymbol(reader, litTree);
+            if (sym < 0) return false;
+            if (sym < 256) {
+                if (state.len >= state.max) return false;
+                out[state.len++] = sym;
+            } else if (sym === 256) {
+                return true;
+            } else if (sym <= 285) {
+                var lenExtra = reader.bits(LEN_EXTRA[sym - 257]);
+                if (lenExtra < 0) return false;
+                var length = LEN_BASE[sym - 257] + lenExtra;
+                var distSym = decodeSymbol(reader, distTree);
+                if (distSym < 0 || distSym > 29) return false;
+                var distExtra = reader.bits(DIST_EXTRA[distSym]);
+                if (distExtra < 0) return false;
+                var distance = DIST_BASE[distSym] + distExtra;
+                if (distance < 1 || distance > state.len) return false;
+                if (state.len + length > state.max) return false;
+                for (var k = 0; k < length; k++) out[state.len] = out[state.len++ - distance];
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    function inflate(bytes) {
+        if (!bytes || !bytes.length || bytes.length > MAX_COMPRESSED_BYTES) return null;
+        var reader = new BitReader(bytes);
+        var out = new Uint8Array(MAX_INFLATE_OUTPUT);
+        var state = { len: 0, symbols: 0, max: MAX_INFLATE_OUTPUT };
+        var bfinal = 0;
+        var blocks = 0;
+        while (!bfinal) {
+            if (++blocks > 32) return null;
+            bfinal = reader.bits(1);
+            var btype = reader.bits(2);
+            if (bfinal < 0 || btype < 0) return null;
+            var ok = false;
+            if (btype === 0) ok = inflateStored(reader, out, state);
+            else if (btype === 1) ok = inflateCodes(reader, out, state, FIXED_TREES.lit, FIXED_TREES.dist);
+            else if (btype === 2) {
+                var trees = readDynamicTrees(reader);
+                if (!trees) return null;
+                ok = inflateCodes(reader, out, state, trees.lit, trees.dist);
+            }
+            if (!ok) return null;
+        }
+        return { out: out.subarray(0, state.len), consumed: reader.p };
+    }
+
+    var CRC_TABLE = (function () {
+        var table = new Uint32Array(256);
+        for (var n = 0; n < 256; n++) {
+            var c = n;
+            for (var k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+            table[n] = c >>> 0;
+        }
+        return table;
+    })();
+
+    function crc32(bytes) {
+        var c = 0xffffffff;
+        for (var i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 255] ^ (c >>> 8);
+        return (c ^ 0xffffffff) >>> 0;
+    }
+
+    function adler32(bytes) {
+        var a = 1;
+        var b = 0;
+        var i = 0;
+        while (i < bytes.length) {
+            var end = Math.min(bytes.length, i + 5552);
+            for (; i < end; i++) {
+                a += bytes[i];
+                b += a;
+            }
+            a %= 65521;
+            b %= 65521;
+        }
+        return ((b << 16) | a) >>> 0;
+    }
+
+    function readU32LE(bytes, offset) {
+        return (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
+    }
+
+    function readU32BE(bytes, offset) {
+        return ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
+    }
+
+    function gunzip(bytes) {
+        if (!bytes || bytes.length < 18 || bytes[0] !== 0x1f || bytes[1] !== 0x8b || bytes[2] !== 8) return null;
+        var flags = bytes[3];
+        if (flags & 0xe0) return null;
+        var pos = 10;
+        if (flags & 4) {
+            if (pos + 2 > bytes.length) return null;
+            pos += 2 + (bytes[pos] | (bytes[pos + 1] << 8));
+        }
+        if (flags & 8) {
+            while (pos < bytes.length && bytes[pos] !== 0) pos++;
+            pos++;
+        }
+        if (flags & 16) {
+            while (pos < bytes.length && bytes[pos] !== 0) pos++;
+            pos++;
+        }
+        if (flags & 2) pos += 2;
+        if (pos <= 0 || pos >= bytes.length - 8) return null;
+        var result = inflate(bytes.subarray(pos));
+        if (!result || bytes.length - (pos + result.consumed) !== 8) return null;
+        var trailer = pos + result.consumed;
+        if (readU32LE(bytes, trailer) !== crc32(result.out)) return null;
+        if (readU32LE(bytes, trailer + 4) !== (result.out.length >>> 0)) return null;
+        return result.out;
+    }
+
+    function isZlibHeader(bytes) {
+        if (!bytes || bytes.length < 6) return false;
+        var cmf = bytes[0];
+        var flg = bytes[1];
+        if ((cmf & 15) !== 8 || (cmf >> 4) > 7) return false;
+        if (((cmf << 8) + flg) % 31 !== 0) return false;
+        if (flg & 32) return false;
+        return true;
+    }
+
+    function inflateZlib(bytes) {
+        if (!isZlibHeader(bytes)) return null;
+        var result = inflate(bytes.subarray(2));
+        if (!result || bytes.length - (2 + result.consumed) !== 4) return null;
+        if (readU32BE(bytes, 2 + result.consumed) !== adler32(result.out)) return null;
+        return result.out;
+    }
+
+    function inflateRawStrict(bytes) {
+        var result = inflate(bytes);
+        if (!result || result.consumed !== bytes.length) return null;
+        return result.out;
+    }
+
+    function utf8Strict(bytes) {
+        try {
+            return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function payloadRedirect(text) {
+        if (!text || text.length > 4096) return null;
+        if (text.charAt(0) === '{') {
+            var obj;
+            try { obj = JSON.parse(text); } catch (e) { return null; }
+            if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+            var keys = Object.keys(obj);
+            if (!keys.length || keys.length > 8) return null;
+            for (var i = 0; i < keys.length; i++) {
+                if (typeof obj[keys[i]] !== 'string') continue;
+                if (!GENERIC_REDIRECT_SET[keys[i].toLowerCase()]) continue;
+                var fromJson = acceptHttpUrl(obj[keys[i]].trim());
+                if (fromJson) return fromJson;
+            }
+            return null;
+        }
+        if (text.indexOf('=') === -1 || /\s/.test(text)) return null;
+        var parts = rawParams('?' + text);
+        if (!parts.length || parts.length > 8) return null;
+        for (var p = 0; p < parts.length; p++) {
+            if (!GENERIC_REDIRECT_SET[safeDecode(parts[p].name).toLowerCase()]) continue;
+            var fromQuery = acceptHttpUrl(safeDecode(parts[p].value).trim());
+            if (fromQuery) return fromQuery;
+        }
+        return null;
+    }
+
+    function textToRedirect(bytes, allowPayload) {
+        var text = utf8Strict(bytes);
+        if (text == null) return null;
+        text = text.replace(/^\uFEFF/, '').trim();
+        if (!text) return null;
+        var direct = acceptHttpUrl(text);
+        if (direct) return direct;
+        if (/%[0-9a-f]{2}/i.test(text)) {
+            try {
+                var decoded = decodeURIComponent(text.replace(/\+/g, '%20')).trim();
+                var nested = acceptHttpUrl(decoded);
+                if (nested) return nested;
+            } catch (e) { /* not a percent-encoded URL */ }
+        }
+        return allowPayload ? payloadRedirect(text) : null;
+    }
+
+    function interpretEncodedBytes(bytes, allowPayload, allowRawDeflate) {
+        if (!bytes || !bytes.length || bytes.length > MAX_COMPRESSED_BYTES) return null;
+        if (bytes.length >= 3 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+            var gzipped = gunzip(bytes);
+            return gzipped ? textToRedirect(gzipped, allowPayload) : null;
+        }
+        if (isZlibHeader(bytes)) {
+            var zipped = inflateZlib(bytes);
+            return zipped ? textToRedirect(zipped, allowPayload) : null;
+        }
+        var plain = textToRedirect(bytes, allowPayload);
+        if (plain) return plain;
+        if (!allowRawDeflate || utf8Strict(bytes) != null) return null;
+        var raw = inflateRawStrict(bytes);
+        return raw ? textToRedirect(raw, allowPayload) : null;
+    }
+
+    function tryEncodedRedirect(value, allowPayload, allowPrefix, allowRawDeflate) {
+        if (typeof value !== 'string') return null;
+        var trimmed = value.trim();
+        if (trimmed.length < 12 || trimmed.length > MAX_BASE64_CHARS) return null;
+        if (trimmed.indexOf('.') !== -1) return null;
+        if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(trimmed)) return null;
+        var bytes = decodeBase64(trimmed);
+        if (bytes) return interpretEncodedBytes(bytes, allowPayload, allowRawDeflate);
+        // Bing click wrappers prefix the base64 with "a1". Only try a short
+        // prefix when the whole value is not itself valid base64.
+        if (!allowPrefix) return null;
+        for (var n = 1; n <= 3 && n < trimmed.length; n++) {
+            var head = trimmed.slice(0, n);
+            var tail = trimmed.slice(n);
+            if (!/^[A-Za-z0-9]+$/.test(head)) break;
+            if (!/^[A-Za-z0-9+/_-]{12,}={0,2}$/.test(tail)) continue;
+            var suffix = decodeBase64(tail);
+            if (!suffix) continue;
+            var found = interpretEncodedBytes(suffix, allowPayload, allowRawDeflate);
+            if (found) return found;
+        }
+        return null;
+    }
+
     function decodeRedirectTarget(raw) {
         if (typeof raw !== 'string' || !raw) return null;
         var current = raw.trim();
         for (var i = 0; i < 3; i++) {
             var direct = acceptHttpUrl(current);
             if (direct) return direct;
+            var encoded = tryEncodedRedirect(current, true, true, true);
+            if (encoded) return encoded;
             if (!/%[0-9a-f]{2}/i.test(current)) return null;
             var next;
             try {
@@ -514,7 +1030,7 @@
             if (next === current) return null;
             current = next.trim();
         }
-        return acceptHttpUrl(current);
+        return acceptHttpUrl(current) || tryEncodedRedirect(current, true, true, true);
     }
 
     function sameHref(a, b) {
@@ -571,7 +1087,29 @@
             }
         }
         if (!allowGenericUnwrap(url)) return null;
-        return firstHttpParam(url, GENERIC_REDIRECT_PARAMS);
+        var generic = firstHttpParam(url, GENERIC_REDIRECT_PARAMS);
+        if (generic) return generic;
+        return opaqueEncodedParam(url);
+    }
+
+    // Arbitrary parameters are only unwrapped when the entire decoded value is
+    // one http(s) URL (or gzip/zlib of one). Search fields, auth tokens, and
+    // JWTs are skipped. JSON bodies and raw deflate are limited to known
+    // redirect parameters, where a structured payload is expected.
+    function opaqueEncodedParam(url) {
+        var parts = rawParams(url.search);
+        for (var i = 0; i < parts.length; i++) {
+            var name = safeDecode(parts[i].name).toLowerCase();
+            if (!name || GENERIC_REDIRECT_SET[name] || ENCODED_REDIRECT_DENY[name]) continue;
+            if (name === 'q' || name === 'query' || name === 'search' || name === 'text' || name === 'term') continue;
+            var value = parts[i].value;
+            if (/%[0-9a-f]{2}/i.test(value)) {
+                try { value = decodeURIComponent(value); } catch (e) { continue; }
+            }
+            var dest = tryEncodedRedirect(value, false, false, false);
+            if (dest && !sameHref(dest, url.href)) return dest;
+        }
+        return null;
     }
 
     function isSensitiveHost(hostname) {
@@ -1010,6 +1548,6 @@
         cleanUrl: cleanUrl,
         install: install,
         applyLocation: applyLocation,
-        version: '1.0.0'
+        version: '1.1.0'
     };
 });
